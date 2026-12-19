@@ -1,0 +1,463 @@
+  <script>
+    // --- Safe Storage ---
+    const memoryStore = {};
+    function safeStorageGet(key) {
+      try {
+        const val = window.localStorage.getItem(key);
+        return val !== null ? val : (memoryStore[key] || null);
+      } catch (e) {
+        return memoryStore[key] || null;
+      }
+    }
+    function safeStorageSet(key, value) {
+      memoryStore[key] = value;
+      try { window.localStorage.setItem(key, value); } catch (e) {}
+    }
+
+    // --- Config ---
+    const FIREBASE_CONFIG = { apiKey: '', authDomain: '', projectId: '', appId: '' };
+    const DERIV_OAUTH_EXCHANGE_ENDPOINT = ''; // Set to your backend/Worker URL for PKCE code exchange
+    const DEFAULT_OAUTH_APP_ID = '35hrz2VJeAoPztsu2zOgX';
+
+    const STORAGE_USERS = 'elite_bot_users_v3';
+    const STORAGE_SESSION = 'elite_bot_session_v3';
+    const STORAGE_OAUTH = 'elite_bot_oauth_v3';
+    const STORAGE_APPID = 'elite_bot_appid_v3';
+    const STORAGE_PKCE_VERIFIER = 'elite_bot_pkce_verifier_v3';
+
+    // Valid access codes (uppercase). Add or change your codes here.
+    const VALID_ACCESS_CODES = new Set([
+      'ELITE-101', 'ELITE-202', 'ELITE-303', 'ELITE-VIP', 'OAUTH'
+    ]);
+
+    // --- Global App State ---
+    const state = {
+      authMode: 'signin', // 'signin' | 'register'
+      user: null,
+      appId: safeStorageGet(STORAGE_APPID) || DEFAULT_OAUTH_APP_ID,
+      oauthAccounts: [],
+      activeOAuthAccount: null,
+      ws: null,
+      bot2: { awaitingContract: false },
+      bot3: { awaitingContract: false }
+    };
+
+    function safeJsonParse(raw) {
+      try { return JSON.parse(raw); } catch (e) { return null; }
+    }
+
+    // --- Toast Notifications ---
+    function showToast(message, tone = 'gold') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const el = document.createElement('div');
+      const toneClass =
+        tone === 'crimson'
+          ? 'bg-crimson-950/95 border-crimson-500/70 text-crimson-100'
+          : tone === 'green'
+          ? 'bg-emerald-950/95 border-emerald-500/70 text-emerald-100'
+          : 'bg-surface/95 border-amberGold-500/70 text-amberGold-200';
+      el.className = `pointer-events-auto border rounded-xl px-3.5 py-2.5 text-xs font-semibold shadow-2xl transition-all duration-200 ${toneClass}`;
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        setTimeout(() => el.remove(), 220);
+      }, 3600);
+    }
+
+    // --- View Navigation ---
+    function hideAllViews() {
+      ['view-auth', 'view-lobby', 'view-bot1', 'view-bot2', 'view-bot3'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.classList.add('hidden');
+      });
+    }
+
+    function showAuthScreen() {
+      hideAllViews();
+      const bar = document.getElementById('shared-connection-wrapper');
+      if (bar) bar.classList.add('hidden');
+      const auth = document.getElementById('view-auth');
+      if (auth) auth.classList.remove('hidden');
+    }
+
+    function showLobbyScreen() {
+      hideAllViews();
+      const bar = document.getElementById('shared-connection-wrapper');
+      if (bar) bar.classList.remove('hidden');
+      const lobby = document.getElementById('view-lobby');
+      if (lobby) lobby.classList.remove('hidden');
+    }
+
+    function openBotView(botId) {
+      const target = document.getElementById(`view-${botId}`);
+      if (!target) {
+        showToast(`Bot view "${botId}" is not loaded on this page.`, 'crimson');
+        return;
+      }
+      hideAllViews();
+      const bar = document.getElementById('shared-connection-wrapper');
+      if (bar) bar.classList.remove('hidden');
+      target.classList.remove('hidden');
+    }
+
+    // --- Auth Tabs & Local Account Storage ---
+    function switchAuthTab(mode) {
+      state.authMode = mode === 'register' ? 'register' : 'signin';
+      const isRegister = state.authMode === 'register';
+
+      const tabSignIn = document.getElementById('tab-signin');
+      const tabRegister = document.getElementById('tab-register');
+      const nameWrap = document.getElementById('field-fullname-wrap');
+      const nameInput = document.getElementById('input-fullname');
+      const submitBtn = document.getElementById('btn-auth-submit');
+
+      if (tabSignIn && tabRegister) {
+        const activeClasses = ['bg-crimson-600', 'text-white', 'shadow-[0_0_12px_rgba(239,68,68,0.45)]'];
+        const idleClasses = ['text-gray-400', 'hover:text-white'];
+        if (isRegister) {
+          tabRegister.classList.add(...activeClasses);
+          tabRegister.classList.remove(...idleClasses);
+          tabSignIn.classList.remove(...activeClasses);
+          tabSignIn.classList.add(...idleClasses);
+        } else {
+          tabSignIn.classList.add(...activeClasses);
+          tabSignIn.classList.remove(...idleClasses);
+          tabRegister.classList.remove(...activeClasses);
+          tabRegister.classList.add(...idleClasses);
+        }
+      }
+
+      if (nameWrap) nameWrap.classList.toggle('hidden', !isRegister);
+      if (nameInput) nameInput.required = isRegister;
+      if (submitBtn) {
+        submitBtn.textContent = isRegister ? 'Create Account & Enter Lobby' : 'Sign In to Bot Lobby';
+      }
+    }
+
+    function loadUsersMap() {
+      const parsed = safeJsonParse(safeStorageGet(STORAGE_USERS) || '{}');
+      return parsed && typeof parsed === 'object' ? parsed : {};
+    }
+
+    function saveUsersMap(users) {
+      safeStorageSet(STORAGE_USERS, JSON.stringify(users));
+    }
+
+    function completeLogin(userObj) {
+      state.user = userObj;
+      safeStorageSet(STORAGE_SESSION, JSON.stringify(userObj));
+      const userLabel = document.getElementById('global-user-label');
+      if (userLabel) userLabel.textContent = userObj.name || userObj.email || 'VIP Trader';
+      showLobbyScreen();
+    }
+
+    function submitAuthForm(event) {
+      event.preventDefault();
+
+      const emailEl = document.getElementById('input-email');
+      const passEl = document.getElementById('input-password');
+      const nameEl = document.getElementById('input-fullname');
+      const codeEl = document.getElementById('input-access-code');
+
+      const email = (emailEl?.value || '').trim().toLowerCase();
+      const password = passEl?.value || '';
+      const fullName = (nameEl?.value || '').trim();
+      const accessCode = (codeEl?.value || '').trim().toUpperCase();
+
+      if (!email || !email.includes('@')) {
+        showToast('Enter a valid email address.', 'crimson');
+        return;
+      }
+      if (password.length < 4) {
+        showToast('Password must be at least 4 characters.', 'crimson');
+        return;
+      }
+
+      const users = loadUsersMap();
+
+      if (state.authMode === 'register') {
+        if (!fullName) {
+          showToast('Enter your trader name.', 'crimson');
+          return;
+        }
+        if (users[email]) {
+          showToast('An account with this email already exists. Please Sign In.', 'crimson');
+          switchAuthTab('signin');
+          return;
+        }
+        if (!accessCode || !VALID_ACCESS_CODES.has(accessCode)) {
+          showToast('Enter a valid Access Code (e.g. ELITE-101).', 'crimson');
+          return;
+        }
+
+        users[email] = {
+          email,
+          name: fullName,
+          password,
+          accessCode,
+          createdAt: new Date().toISOString()
+        };
+        saveUsersMap(users);
+        showToast(`Account created for ${fullName}!`, 'green');
+        completeLogin({ email, name: fullName, accessCode });
+        return;
+      }
+
+      // Sign In mode
+      const existing = users[email];
+      if (!existing) {
+        showToast('No account found for this email. Switch to Create Account first.', 'crimson');
+        return;
+      }
+      if (existing.password !== password) {
+        showToast('Incorrect password. Please try again.', 'crimson');
+        return;
+      }
+      // Link access code if not yet saved
+      if (!existing.accessCode) {
+        if (!accessCode || !VALID_ACCESS_CODES.has(accessCode)) {
+          showToast('Enter a valid Access Code (e.g. ELITE-101) to activate your account.', 'crimson');
+          return;
+        }
+        existing.accessCode = accessCode;
+        users[email] = existing;
+        saveUsersMap(users);
+      }
+
+      showToast(`Welcome back, ${existing.name}!`, 'green');
+      completeLogin({ email: existing.email, name: existing.name, accessCode: existing.accessCode });
+    }
+
+    // --- Modal Helpers (A2HS) ---
+    function openAddToHomeModal() {
+      const m = document.getElementById('a2hs-modal');
+      if (m) m.classList.remove('hidden');
+    }
+    function closeAddToHomeModal() {
+      const m = document.getElementById('a2hs-modal');
+      if (m) m.classList.add('hidden');
+    }
+
+    // --- Deriv OAuth PKCE & Helpers ---
+    function showOAuthFallbackNotice(htmlMsg) {
+      const banner = document.getElementById('global-oauth-fallback-banner');
+      const text = document.getElementById('global-oauth-fallback-text');
+      const authWarn = document.getElementById('auth-oauth-warning');
+      if (text) text.innerHTML = htmlMsg;
+      if (banner) banner.classList.remove('hidden');
+      if (authWarn) {
+        authWarn.innerHTML = htmlMsg;
+        authWarn.classList.remove('hidden');
+      }
+    }
+
+    function base64UrlEncode(buffer) {
+      return btoa(String.fromCharCode(...new Uint8Array(buffer)))
+        .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    async function generateCodeChallenge(verifier) {
+      const data = new TextEncoder().encode(verifier);
+      const digest = await crypto.subtle.digest('SHA-256', data);
+      return base64UrlEncode(digest);
+    }
+
+    async function startDerivOAuth() {
+      const appId = state.appId || DEFAULT_OAUTH_APP_ID;
+      const redirectUri = window.location.origin + window.location.pathname;
+      const verifier = base64UrlEncode(crypto.getRandomValues(new Uint8Array(32)));
+      safeStorageSet(STORAGE_PKCE_VERIFIER, verifier);
+      const challenge = await generateCodeChallenge(verifier);
+      const url = `https://auth.deriv.com/oauth2/auth?app_id=${encodeURIComponent(appId)}&response_type=code&redirect_uri=${encodeURIComponent(redirectUri)}&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256`;
+      window.location.href = url;
+    }
+
+    function populateAccountSwitcher() {
+      const sel = document.getElementById('global-account-switcher');
+      if (!sel || !state.oauthAccounts.length) return;
+      sel.innerHTML = state.oauthAccounts
+        .map((a) => `<option value="${a.account}">${a.account} (${a.isVirtual ? 'Demo' : 'Real'} · ${a.currency})</option>`)
+        .join('');
+      sel.classList.remove('hidden');
+    }
+
+    function switchDerivOAuthAccount(acctId) {
+      const found = state.oauthAccounts.find((a) => a.account === acctId);
+      if (!found) return;
+      state.activeOAuthAccount = found;
+      connectWithDerivToken(found.token, state.appId);
+    }
+
+    function switchToSimulator() {
+      if (state.ws) {
+        try { state.ws.close(); } catch (e) {}
+        state.ws = null;
+      }
+      state.bot2.awaitingContract = false;
+      state.bot3.awaitingContract = false;
+      const badge = document.getElementById('global-mode-badge');
+      const status = document.getElementById('global-ws-status');
+      if (badge) badge.textContent = 'SIMULATOR';
+      if (status) status.textContent = 'Simulator Feed Active';
+      showToast('Switched to Simulator mode.', 'gold');
+    }
+
+    function connectManualPatToken(token) {
+      const cleaned = String(token || '').trim();
+      if (!cleaned) {
+        showToast('Paste a Deriv API token first.', 'crimson');
+        return;
+      }
+      connectWithDerivToken(cleaned, state.appId || DEFAULT_OAUTH_APP_ID);
+    }
+
+    function connectWithDerivToken(token, appId = DEFAULT_OAUTH_APP_ID) {
+      const wsUrl = `wss://ws.derivws.com/websockets/v3?app_id=${encodeURIComponent(appId)}`;
+      connectWithDerivWsUrl(wsUrl, token);
+    }
+
+    function connectWithDerivWsUrl(wsUrl, token = null) {
+      if (state.ws) {
+        try { state.ws.close(); } catch (e) {}
+      }
+      const ws = new WebSocket(wsUrl);
+      state.ws = ws;
+
+      ws.onopen = () => {
+        if (token) ws.send(JSON.stringify({ authorize: token }));
+      };
+
+      ws.onmessage = (event) => {
+        const data = safeJsonParse(event.data);
+        if (!data) return;
+        if (data.error) {
+          state.bot2.awaitingContract = false;
+          state.bot3.awaitingContract = false;
+          showToast(`Deriv API: ${data.error.message || 'Error'}`, 'crimson');
+          return;
+        }
+        if (data.msg_type === 'authorize' && data.authorize) {
+          const badge = document.getElementById('global-mode-badge');
+          const status = document.getElementById('global-ws-status');
+          const bal = document.getElementById('global-balance-display');
+          if (badge) badge.textContent = data.authorize.is_virtual ? 'DEMO' : 'REAL';
+          if (status) status.textContent = `Connected (${data.authorize.loginid})`;
+          if (bal && typeof data.authorize.balance === 'number') {
+            bal.textContent = `$${data.authorize.balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+          }
+          showToast(`Connected to Deriv (${data.authorize.loginid})`, 'green');
+        }
+      };
+
+      ws.onerror = () => showToast('WebSocket connection error.', 'crimson');
+    }
+
+    function parseDerivOAuthCallback() {
+      const searchStr = window.location.search.startsWith('?') ? window.location.search.slice(1) : '';
+      const hashStr = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
+      const searchParams = new URLSearchParams(searchStr);
+      const hashParams = new URLSearchParams(hashStr);
+      const getParam = (k) => searchParams.get(k) || hashParams.get(k);
+
+      const oauthError = getParam('error') || getParam('error_description');
+      if (oauthError) {
+        try { window.history.replaceState({}, document.title, window.location.pathname); } catch (e) {}
+        showOAuthFallbackNotice(`Deriv OAuth returned an error (<strong>${oauthError}</strong>). Tap <strong>Retry Deriv Login</strong> to try again.`);
+        showToast(`OAuth Error: ${oauthError}.`, 'crimson');
+        return false;
+      }
+
+      const authCode = getParam('code');
+      if (authCode) {
+        try { window.history.replaceState({}, document.title, window.location.pathname); } catch (e) {}
+        completeLogin({ email: 'oauth-trader@deriv.com', name: 'Deriv OAuth Trader', accessCode: 'OAUTH' });
+
+        const codeVerifier = safeStorageGet(STORAGE_PKCE_VERIFIER) || '';
+        const redirectUri = window.location.origin + window.location.pathname;
+        const targetUrl = DERIV_OAUTH_EXCHANGE_ENDPOINT || 'https://auth.deriv.com/oauth2/token';
+        const isBackend = Boolean(DERIV_OAUTH_EXCHANGE_ENDPOINT);
+
+        showToast('Exchanging Deriv OAuth code...', 'gold');
+
+        const fetchOptions = isBackend
+          ? {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ code: authCode, code_verifier: codeVerifier, redirect_uri: redirectUri })
+            }
+          : {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: new URLSearchParams({
+                grant_type: 'authorization_code',
+                code: authCode,
+                redirect_uri: redirectUri,
+                client_id: state.appId || DEFAULT_OAUTH_APP_ID,
+                code_verifier: codeVerifier
+              }).toString()
+            };
+
+        fetch(targetUrl, fetchOptions)
+          .then(async (r) => {
+            const data = await r.json().catch(() => ({}));
+            if (!r.ok) throw new Error(data.error_description || data.error || `HTTP ${r.status}`);
+            return data;
+          })
+          .then((data) => {
+            safeStorageSet(STORAGE_PKCE_VERIFIER, '');
+            const token = data && (data.access_token || data.token);
+            if (data && data.ws_url) {
+              connectWithDerivWsUrl(data.ws_url);
+            } else if (token) {
+              connectWithDerivToken(token, state.appId || DEFAULT_OAUTH_APP_ID);
+            } else {
+              showOAuthFallbackNotice('OAuth exchange succeeded but did not return an <strong>access_token</strong> or <strong>ws_url</strong>.');
+            }
+          })
+          .catch((err) => {
+            showOAuthFallbackNotice(
+              `Direct browser OAuth exchange failed (<strong>${err.message || 'CORS or network error'}</strong>). ` +
+              `Deploy a backend/Worker token endpoint and set <strong>DERIV_OAUTH_EXCHANGE_ENDPOINT</strong>.`
+            );
+            showToast('Direct OAuth exchange failed. Check notice banner.', 'crimson');
+          });
+        return true;
+      }
+
+      const accounts = [];
+      let i = 1;
+      while (getParam(`acct${i}`) && getParam(`token${i}`)) {
+        const acct = getParam(`acct${i}`).trim();
+        const token = getParam(`token${i}`).trim();
+        const cur = (getParam(`cur${i}`) || 'USD').trim();
+        if (acct && token) accounts.push({ account: acct, token, currency: cur, isVirtual: /^VRT/i.test(acct) });
+        i++;
+      }
+
+      if (accounts.length === 0) return false;
+      try { window.history.replaceState({}, document.title, window.location.pathname); } catch (e) {}
+
+      state.oauthAccounts = accounts;
+      state.activeOAuthAccount = accounts[0];
+      safeStorageSet(STORAGE_OAUTH, JSON.stringify({ accounts, activeAccount: accounts[0].account }));
+
+      completeLogin({ email: `${accounts[0].account} (${accounts[0].isVirtual ? 'Demo' : 'Real'})`, name: `Deriv ${accounts[0].account}` });
+      populateAccountSwitcher();
+      connectWithDerivToken(accounts[0].token, state.appId);
+      return true;
+    }
+
+    // --- Boot ---
+    document.addEventListener('DOMContentLoaded', () => {
+      switchAuthTab('signin');
+      if (parseDerivOAuthCallback()) return;
+      const savedSession = safeJsonParse(safeStorageGet(STORAGE_SESSION) || 'null');
+      if (savedSession && savedSession.email) {
+        completeLogin(savedSession);
+      } else {
+        showAuthScreen();
+      }
+    });
+  </script>
